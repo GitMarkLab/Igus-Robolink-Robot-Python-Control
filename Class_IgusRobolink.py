@@ -31,7 +31,10 @@ class RobotError(Exception):
 
 
 def decode_joint_error(code):
-    """0x05 -> ['TEMP (Uebertemperatur)', 'MNE (Motor nicht freigegeben)']"""
+    """0x05 -> ['TEMP (Uebertemperatur)', 'MNE (Motor nicht freigegeben)']; codes > 0xFF (e.g. 512 = joint not
+    present / not connected) are returned as 'code N'"""
+    if code > 0xFF:
+        return ["code %d (Achse nicht verbunden?)" % code]
     return [txt for bit, txt in JOINT_ERROR_BITS.items() if code & bit]
 
 
@@ -228,8 +231,13 @@ class IgusRobolink:
             elif kind == "CMDERROR" and len(p) > 3:
                 self._acks[int(p[3])] = (False, " ".join(p[4:]))
             elif kind == "INFO" and len(p) > 3 and p[3] == "ReferencingInfo":
-                self._refinfo = {"all": int(p[4]), "joints": _after(p, "Joints", 12, int) or [],
-                                 "mandatory": (_after(p, "Mandatory", 1, int) or [None])[0]}
+                # firmware V14 omits the space before "Mandatory" ("... 0 0Mandatory 1"), so parse with regex
+                m_all = re.search(r"ReferencingInfo\s+(\d+)", msg)
+                m_j = re.search(r"Joints((?:\s+\d+)+)", msg)
+                m_m = re.search(r"Mandatory\s+(\d+)", msg)
+                self._refinfo = {"all": int(m_all.group(1)) if m_all else 0,
+                                 "joints": [int(v) for v in m_j.group(1).split()][:12] if m_j else [],
+                                 "mandatory": int(m_m.group(1)) if m_m else None}
             elif kind == "EXECEND" or "MoveTo done" in msg:
                 self._exec_done += 1
                 self.status['PositionReached'] = True

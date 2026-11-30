@@ -68,6 +68,14 @@ def test_single_joint_index_from_1():
 
 def test_decode():
     assert decode_joint_error(5) == ["TEMP (Uebertemperatur)", "MNE (Motor nicht freigegeben)"]
+    assert decode_joint_error(512)[0].startswith("code 512")
+
+
+def test_refinfo_v14_format():
+    m, r = robot()
+    info = r.get_reference_info()
+    assert info["joints"][:5] == [0] * 5 and info["mandatory"] == 1
+    r.disconnect(disable=False)
 
 
 if __name__ == "__main__":

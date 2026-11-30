@@ -70,7 +70,7 @@ class MockCRI:
         self.cmds.append(" ".join(a))
         if a[0] == "GetReferencingInfo":
             all_bits = 1 if all(r == 1 for r in self.ref) else (2 if 2 in self.ref else 0)
-            self._send(c, "INFO ReferencingInfo %d Joints %s 0 0 0 0 0 0 0 Mandatory 1 RefWithProg 0 0" % (
+            self._send(c, "INFO ReferencingInfo %d Joints %s 0 0 0 0 0 0 0Mandatory 1 RefWithProg 0 0" % (
                 all_bits, " ".join(map(str, self.ref))))
             return
         if a[0] == "Enable" and not self.fail_enable:
