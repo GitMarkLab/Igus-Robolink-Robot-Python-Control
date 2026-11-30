@@ -364,6 +364,10 @@ class IgusRobolink:
         self.enable()
         self.send_cmd("ReferenceAllJoints")
         self._wait_referenced(lambda info: info["all"] & 1, timeout)
+        # the controller references the joints one after the other and goes on even if a joint reports
+        # a short position lag after its switch (seen on joint 3, V980-14); clear it with Reset + Enable
+        if any(c & ~0x04 for c in self.status['JointErrors']):
+            self.enable()
         self.status['ReferenceAllReached'] = True
         print("Reached")
         return True
@@ -385,16 +389,22 @@ class IgusRobolink:
         self.status['ReferenceAllReached'] = self.is_referenced()
         return self.status['ReferenceAllReached']
 
-    def _wait_referenced(self, done, timeout):
+    def _wait_referenced(self, done, timeout, stall=20.0):
+        """wait until done(info). Joint errors alone do not abort (the controller keeps sequencing through
+        them), but if errors persist and no further joint gets referenced for `stall` s, give up."""
         end = time.time() + timeout
         time.sleep(1.0)
+        last_count, last_progress = -1, time.time()
         while time.time() < end:
             info = self.get_reference_info()
             if done(info):
                 return info
+            count = sum(j & 1 for j in info["joints"])
+            if count != last_count:
+                last_count, last_progress = count, time.time()
             bad = [c for c in self.status['JointErrors'] if c & ~0x04]     # anything but MNE
-            if bad and not (info["all"] & 2):
-                raise RobotError("Referenzieren abgebrochen: %s" % self.errors())
+            if bad and time.time() - last_progress > stall:
+                raise RobotError("Referenzieren haengt: %s" % self.errors())
             time.sleep(1.0)
         raise TimeoutError("Referenzieren nicht fertig nach %.0f s (%s)" % (timeout, self.errors()))
 
