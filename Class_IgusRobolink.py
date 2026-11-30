@@ -89,6 +89,9 @@ class IgusRobolink:
             'ApproachSpeedX': 0.0,
             'ApproachSpeedY': 0.0,
             'ApproachSpeedZ': 0.0,
+            'ApproachSpeedA': 0.0,           # rotations (jog), used by jog()
+            'ApproachSpeedB': 0.0,
+            'ApproachSpeedC': 0.0,
         }
         self.robot_position = {'x': 250.00, 'y': 0.0, 'z': 250.00, 'rx': -180.00, 'ry': 0.00, 'rz': 180.00, 'speed': 0}
         self.robot_limits = {'z_min': 115.00, 'z_max': 300.00, 'x_min': 130.00, 'x_max': 300.00,
@@ -175,8 +178,9 @@ class IgusRobolink:
         while self._running.is_set():
             s = self.status
             try:
-                self._raw_send("ALIVEJOG %.1f %.1f %.1f 0.0 0.0 0.0 0.0 0.0 0.0" % (
-                    s['ApproachSpeedX'], s['ApproachSpeedY'], s['ApproachSpeedZ']))
+                self._raw_send("ALIVEJOG %.1f %.1f %.1f %.1f %.1f %.1f 0.0 0.0 0.0" % (
+                    s['ApproachSpeedX'], s['ApproachSpeedY'], s['ApproachSpeedZ'],
+                    s['ApproachSpeedA'], s['ApproachSpeedB'], s['ApproachSpeedC']))
             except OSError:
                 break
             time.sleep(HEARTBEAT_S)
@@ -493,9 +497,14 @@ class IgusRobolink:
         self.status["ApproachSpeed" + vector.upper()] = float(speed)
 
     def approach_stop(self):
-        self.status["ApproachSpeedX"] = 0.0
-        self.status["ApproachSpeedY"] = 0.0
-        self.status["ApproachSpeedZ"] = 0.0
+        for k in "XYZABC":
+            self.status["ApproachSpeed" + k] = 0.0
+
+    def jog(self, x=0.0, y=0.0, z=0.0, a=0.0, b=0.0, c=0.0):
+        """set all six jog values at once (percent -100..100, sent by the heartbeat until changed or
+        approach_stop()); needs enable() and motion_type('cartesian') or ('joint')"""
+        for k, v in zip("XYZABC", (x, y, z, a, b, c)):
+            self.status["ApproachSpeed" + k] = max(-100.0, min(100.0, float(v)))
 
     def heartbeat_robot_speed(self, x=0, y=0, z=0, rx=0, ry=0, rz=0, log=False):
         """single ALIVEJOG with explicit jog values (the heartbeat thread sends zeros/approach speeds anyway)"""
