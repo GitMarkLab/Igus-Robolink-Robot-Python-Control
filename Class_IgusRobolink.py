@@ -64,7 +64,8 @@ class IgusRobolink:
         self._threads = []
         self._cnt = 0
         self._acks = {}                  # cnt -> (ok, text)
-        self._exec_done = 0              # counts EXECEND / "MoveTo done"
+        self._exec_done = 0              # counts EXECEND (or "MoveTo done" if the firmware sends no EXECEND)
+        self._have_execend = False
         self._exec_error = None
         self._refinfo = None
         self.log = []                    # last LOGMSG lines (max 200)
@@ -238,7 +239,11 @@ class IgusRobolink:
                 self._refinfo = {"all": int(m_all.group(1)) if m_all else 0,
                                  "joints": [int(v) for v in m_j.group(1).split()][:12] if m_j else [],
                                  "mandatory": int(m_m.group(1)) if m_m else None}
-            elif kind == "EXECEND" or "MoveTo done" in msg:
+            elif kind == "EXECEND" or ("MoveTo done" in msg and not self._have_execend):
+                # V980-14 sends both EXECEND and a LOGMSG "MoveTo done" per move; counting both made the
+                # next move() return immediately. Once EXECEND has been seen, only EXECEND counts.
+                if kind == "EXECEND":
+                    self._have_execend = True
                 self._exec_done += 1
                 self.status['PositionReached'] = True
             elif kind == "EXECERROR":
@@ -440,7 +445,18 @@ class IgusRobolink:
             self.status['PositionReached'] = False
             done0, self._exec_error = self._exec_done, None
         self.send_cmd("Move Cart %s %s %s %s %s %s 0 0 0 %s #base" % (x, y, z, rx, ry, rz, speed))
-        ok = self._wait(lambda: self._exec_done > done0 or self._exec_error or not self.connected, timeout)
+        target = (float(x), float(y), float(z))
+
+        def at_target():
+            try:
+                pos = [float(v) for v in self.status['GlobalPosition'].split()[:3]]
+            except (KeyError, ValueError, AttributeError):
+                return True                       # no position known: trust the done message
+            return max(abs(a - b) for a, b in zip(pos, target)) < 1.0
+
+        # done message AND position at target (guards against a late done message of the previous move)
+        ok = self._wait(lambda: (self._exec_done > done0 and at_target()) or self._exec_error or not self.connected,
+                        timeout)
         if self._exec_error:
             raise RobotError("Bewegung abgebrochen: %s" % self._exec_error)
         if not ok:
