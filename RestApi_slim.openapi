@@ -4,7 +4,7 @@ info:
   description: REST API zur Steuerung des Igus Robolink Roboters.
   version: 1.0.0
 servers:
-  - url: https://f6f7-2a00-6020-4197-200-a818-6364-f6f3-9149.ngrok-free.app
+  - url: https://YOUR-NGROK-ID.ngrok-free.app
     description: Lokaler Server für den Roboter
 
 paths:

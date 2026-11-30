@@ -1,3 +1,4 @@
+import os
 from flask import Flask, request, jsonify
 from Class_IgusRobolink import IgusRobolink 
 import time
@@ -45,7 +46,31 @@ app = Flask(__name__)
 #           "speed": 10
 #         }'
 
-robot = IgusRobolink("192.168.3.11")
+robot = IgusRobolink(os.environ.get("IGUS_IP", "192.168.3.11"))
+
+# ---- access protection: set IGUS_API_TOKEN, then every request needs the header "X-Api-Token: <token>"
+#      (important when the API is reachable from outside, e.g. via ngrok)
+import os, hmac
+API_TOKEN = os.environ.get("IGUS_API_TOKEN", "")
+
+
+@app.before_request
+def check_token():
+    if not API_TOKEN:
+        return None
+    if not hmac.compare_digest(request.headers.get("X-Api-Token", ""), API_TOKEN):
+        return jsonify({"status": "error", "message": "unauthorized"}), 401
+    return None
+
+
+@app.route('/stop', methods=['POST'])
+def stop_robot():
+    try:
+        robot.stop()
+        return jsonify({"status": "success", "message": "Robot stopped"})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
 
 @app.route('/connect', methods=['POST'])
 def connect():
@@ -304,6 +329,8 @@ def move_reference_position():
 
 
 if __name__ == '__main__':
+    if not API_TOKEN:
+        print('WARNUNG: IGUS_API_TOKEN nicht gesetzt - API ohne Zugriffsschutz, nur lokal betreiben!')
 
     app.run(host='localhost', port=5000)
     #app.run(host='0.0.0.0', port=5000)    

@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "https://2b9d-2a00-6020-4197-200-e9c2-b88b-d078-3073.ngrok-free.app",
+      "url": "https://YOUR-NGROK-ID.ngrok-free.app",
       "description": "Ngrok routed server"
     }
   ],

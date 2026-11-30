@@ -1,462 +1,483 @@
+"""igus robolink (RL-DCi-5S-M and others) via the CRI interface of Commonplace Robotics (TCP port 3920).
+
+Same public API as before (connect, enable, ReferenceAllJoints, move, moveo, approach_start, ...), but rebuilt:
+
+* one socket per instance (no global), a reader thread with a receive buffer (messages split across TCP packets
+  are put back together) and a heartbeat thread that sends ALIVEJOG every HEARTBEAT_S (CRI: 20-500 ms, max ~1 s)
+* STATUS / LOGMSG / INFO / EXEC* messages are parsed by keyword, not by message length, so other firmware
+  versions or extra fields don't silently shift the values
+* every wait has a timeout and raises RobotError / TimeoutError instead of hanging in a busy loop
+* referencing waits for the real answer of "GetReferencingInfo" (all joints referenced), not for a fixed 30 s
+* commands are answered by CMDACK / CMDERROR; send_cmd() can wait for that answer
+
+CRI reference: https://wiki.cpr-robots.com/images/8/81/CPR_RobotInterfaceCRI_V17.pdf
+"""
+import re
+import socket
 import threading
 import time
-import socket
 
-#8 Message 564: CRISTART 564 LOGMSG INFO 445370 SocketCAN ReadLoop stopped 
+CRI_PORT = 3920
+HEARTBEAT_S = 0.1
+
+# joint error bits (CRI V17, "ERROR")
+JOINT_ERROR_BITS = {0x01: "TEMP (Uebertemperatur)", 0x02: "ESTOP/LowV (Versorgung zu niedrig)",
+                    0x04: "MNE (Motor nicht freigegeben)", 0x08: "COM (Kommunikation)", 0x10: "POS (Schleppfehler)",
+                    0x20: "ENC (Encoder)", 0x40: "OC (Ueberstrom)", 0x80: "DRV (Treiberfehler)"}
+
+
+class RobotError(Exception):
+    """CMDERROR, EXECERROR or an error state reported by the controller."""
+
+
+def decode_joint_error(code):
+    """0x05 -> ['TEMP (Uebertemperatur)', 'MNE (Motor nicht freigegeben)']"""
+    return [txt for bit, txt in JOINT_ERROR_BITS.items() if code & bit]
+
+
+def _after(parts, key, n, conv=float):
+    """values following keyword KEY in a split message, or None"""
+    try:
+        i = parts.index(key)
+        return [conv(v) for v in parts[i + 1:i + 1 + n]]
+    except (ValueError, IndexError):
+        return None
+
 
 class IgusRobolink:
-    def __init__(self,ip, robot_type='robolink_dci'):
+    def __init__(self, ip, robot_type='robolink_dci', port=CRI_PORT, n_joints=5, verbose=False):
         self.robot_type = robot_type
         self.ip = ip
-        self.server_address = None
+        self.port = port
+        self.n_joints = n_joints
+        self.verbose = verbose
+        self.server_address = (ip, port)
         self.connected = False
-        self.thread = None
+        self._sock = None
+        self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._changed = threading.Condition(self._state_lock)
+        self._running = threading.Event()
+        self._threads = []
+        self._cnt = 0
+        self._acks = {}                  # cnt -> (ok, text)
+        self._exec_done = 0              # counts EXECEND / "MoveTo done"
+        self._exec_error = None
+        self._refinfo = None
+        self.log = []                    # last LOGMSG lines (max 200)
         self.status = {
-            'Status': False, 
+            'Status': False,
             'Enabled': False,
             'PositionReached': False,
             'ReferenceAllReached': False,
             'MotionType': "",
             'Message': "",
-            'CRI_Status': "", 
+            'CRI_Status': "",
             'GlobalPosition': '',
-            'RelativePosition': '',            
-            'Error':'',
-            'GlobalSpeed':'',
-            'MotionStatus':'',
-            'ApproachSpeedX':0.0,
-            'ApproachSpeedY':0.0,
-            'ApproachSpeedZ':0.0,            
+            'RelativePosition': '',
+            'Error': '',
+            'JointErrors': [],
+            'Joints': [],
+            'EStop': None,
+            'KinState': None,
+            'GlobalSpeed': '',
+            'MotionStatus': '',
+            'ApproachSpeedX': 0.0,
+            'ApproachSpeedY': 0.0,
+            'ApproachSpeedZ': 0.0,
         }
-        self.robot_position = {
-            'x': 250.00, 
-            'y': 0.0,
-            'z': 250.00,
-            'rx':-180.00,
-            'ry':00.00,
-            'rz':180.00,  
-            'speed':0
-                }        
-        self.robot_limits={
-            'z_min':115.00,
-            'z_max':300.00,
-            'x_min':130.00,
-            'x_max':300.00,            
-            'y_min':115.00,
-            'y_max':300.00,          
-        }
-        self.robot_offset={
-            'x':420.00,
-            'y':-240.00,
-            'z':115.00,
-            'rx':180.00,
-            'ry':0.00,
-            'rz':-180.00               
-        }         # rx, ry, rz = -179.99, -00.00, 180.00
+        self.robot_position = {'x': 250.00, 'y': 0.0, 'z': 250.00, 'rx': -180.00, 'ry': 0.00, 'rz': 180.00, 'speed': 0}
+        self.robot_limits = {'z_min': 115.00, 'z_max': 300.00, 'x_min': 130.00, 'x_max': 300.00,
+                             'y_min': 115.00, 'y_max': 300.00}
+        self.robot_offset = {'x': 420.00, 'y': -240.00, 'z': 115.00, 'rx': 180.00, 'ry': 0.00, 'rz': -180.00}
         self.previous_status = {}
-        self.messages_to_send = []
 
-
-    
-    def connect(self):
-
-
-        print("Start thread")
-        self.thread = threading.Thread(target=self._run)
-        self.thread.daemon = True
-        self.thread.start()   
-        
-        print("Connect")
-        #self.ip = ip   
-        self.server_address = (self.ip, 3920)
-        global sock
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.connect(self.server_address)
-            self.connected = True
-            print(f"Connected to {self.ip} using {self.robot_type} ") 
-            
-        except Exception as e:
-            print("Error connecting to robot:", e)       
-
+    # ------------------------------------------------------------------ connection
+    def connect(self, timeout=5.0):
+        """open the TCP connection, start reader + heartbeat, wait for the first STATUS message"""
+        if self.connected:
+            return True
+        self._sock = socket.create_connection(self.server_address, timeout=timeout)
+        self._sock.settimeout(0.5)
+        self._running.set()
+        self._threads = [threading.Thread(target=self._reader, daemon=True, name="cri-reader"),
+                         threading.Thread(target=self._heartbeat, daemon=True, name="cri-heartbeat")]
+        for t in self._threads:
+            t.start()
+        self.connected = True
+        if not self._wait(lambda: self.status['Joints'], timeout):
+            self.disconnect()
+            raise TimeoutError("keine STATUS-Nachricht vom Roboter")
+        print(f"Connected to {self.ip} using {self.robot_type}")
+        return True
 
     def reconnect(self):
-        self.connect()   
+        self.disconnect(disable=False)
+        return self.connect()
 
-    def disconnect(self):
-        self.disable()
-        if self.connected:
+    def disconnect(self, disable=True):
+        """disable the motors (default) and close the connection; does NOT reconnect"""
+        if not self.connected:
+            return
+        if disable:
             try:
-                sock.close()
-                self.connected = False
-                self.thread.join()  # Wartet, bis der Thread beendet ist
-                print("Disconnected")                
-                print("Disconnected from robot")
+                self.disable()
             except Exception as e:
-                print("Error disconnecting from robot:", e)            
+                print("disable on disconnect failed:", e)
+        self._running.clear()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        for t in self._threads:
+            if t is not threading.current_thread():
+                t.join(timeout=2)
+        self.connected = False
+        print("Disconnected from robot")
 
-    def _run(self):
-        print("in Thread")
-        counter=0
-        while True:
-            if(self.connected):
-                print("Thread connected")
-                while True:
-                    self.print_status()
-                    try:
-                        counter+=1
-                        if len(self.messages_to_send) > 0:
-                            self.command_buffer_write(True)
-                        else:
-                            self.heartbeat(True)
-                        response = "test"
-                        if not response:
-                            print("Lost connection to robot, attempting to reconnect...")
-                            self.reconnect()
-                    except Exception as e:
-                        print("Error in background thread:", e)
-                        self.reconnect()
-            else:
-                print("Thread not connected")
-                time.sleep(0.50)
+    def __enter__(self):
+        self.connect()
+        return self
 
-    def enable(self):
-        comm="CRISTART 1234 CMD Enable CRIEND"
-        self.command_buffer_fill(comm)
-        self.status['Enable'] = True 
-        #time.sleep(2.0)
+    def __exit__(self, *exc):
+        self.disconnect()
 
+    # ------------------------------------------------------------------ low level
+    def _raw_send(self, body):
+        with self._send_lock:
+            self._cnt = self._cnt % 9999 + 1
+            cnt = self._cnt
+            self._sock.sendall(("CRISTART %d %s CRIEND" % (cnt, body)).encode())
+        return cnt
 
-    def reset(self):
-        comm="CRISTART 1234 CMD Reset CRIEND"
-        self.command_buffer_fill(comm)
-        #self.status['Enable'] = True 
-        #time.sleep(2.0)
-        
-        
-        
-    def disable(self):
-        comm="CRISTART 1234 CMD Disable CRIEND"
-        self.command_buffer_fill(comm)
-        #time.sleep(2.0)
+    def send_cmd(self, cmd, wait=True, timeout=3.0):
+        """send 'CMD <cmd>'; with wait=True wait for CMDACK (returns) or CMDERROR (raises RobotError)"""
+        if not self.connected:
+            raise RobotError("nicht verbunden")
+        cnt = self._raw_send("CMD " + cmd)
+        if self.verbose:
+            print("->", cmd)
+        if not wait:
+            return cnt
+        if not self._wait(lambda: cnt in self._acks, timeout):
+            raise TimeoutError("keine Antwort auf CMD %s" % cmd)
+        with self._state_lock:
+            ok, text = self._acks.pop(cnt)
+        if not ok:
+            raise RobotError("CMD %s abgelehnt: %s" % (cmd, text))
+        return cnt
 
-    def enable_magnet(self):
-        comm="CRISTART 1234 CMD DOUT 24 true CRIEND"
-        self.command_buffer_fill(comm)
+    def _heartbeat(self):
+        while self._running.is_set():
+            s = self.status
+            try:
+                self._raw_send("ALIVEJOG %.1f %.1f %.1f 0.0 0.0 0.0 0.0 0.0 0.0" % (
+                    s['ApproachSpeedX'], s['ApproachSpeedY'], s['ApproachSpeedZ']))
+            except OSError:
+                break
+            time.sleep(HEARTBEAT_S)
 
-    def enable_dout(self,pin):
-        comm=f"CRISTART 1234 CMD DOUT {pin} true CRIEND"
-        self.command_buffer_fill(comm)
+    def _reader(self):
+        buf = ""
+        while self._running.is_set():
+            try:
+                data = self._sock.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            buf += data.decode(errors="replace")
+            while "CRIEND" in buf:
+                msg, buf = buf.split("CRIEND", 1)
+                start = msg.find("CRISTART")
+                if start >= 0:
+                    self.pars_msg(msg[start:])
+        if self._running.is_set():                      # connection lost, not closed by us
+            with self._changed:
+                self.connected = False
+                self.status['Message'] = "Verbindung zum Roboter verloren"
+                self._changed.notify_all()
+            print("Lost connection to robot")
 
+    def _wait(self, cond, timeout):
+        end = time.time() + timeout
+        with self._changed:
+            while not cond():
+                left = end - time.time()
+                if left <= 0 or (not self.connected and not self._running.is_set()):
+                    return False
+                self._changed.wait(min(left, 0.2))
+            return True
 
-    def disable_dout(self,pin):
-        comm=f"CRISTART 1234 CMD DOUT {pin} false CRIEND"
-        self.command_buffer_fill(comm)
-        time.sleep(2.0)
+    # ------------------------------------------------------------------ parsing
+    def pars_msg(self, msg):
+        """parse one message (str, 'CRISTART ... ' without CRIEND); also accepts bytes for compatibility"""
+        if isinstance(msg, bytes):
+            msg = msg.decode(errors="replace")
+        p = msg.split()
+        if len(p) < 3:
+            return
+        kind = p[2]
+        with self._changed:
+            if kind == "STATUS":
+                self._parse_status(p)
+            elif kind == "CMDACK" and len(p) > 3:
+                self._acks[int(p[3])] = (True, "")
+            elif kind == "CMDERROR" and len(p) > 3:
+                self._acks[int(p[3])] = (False, " ".join(p[4:]))
+            elif kind == "INFO" and len(p) > 3 and p[3] == "ReferencingInfo":
+                self._refinfo = {"all": int(p[4]), "joints": _after(p, "Joints", 12, int) or [],
+                                 "mandatory": (_after(p, "Mandatory", 1, int) or [None])[0]}
+            elif kind == "EXECEND" or "MoveTo done" in msg:
+                self._exec_done += 1
+                self.status['PositionReached'] = True
+            elif kind == "EXECERROR":
+                self._exec_error = " ".join(p[3:])
+            elif kind == "LOGMSG":
+                text = " ".join(p[4:])
+                self.log = (self.log + [text])[-200:]
+                m = re.search(r"Status:\s*([^,\s]+),?\s*(\S+)", text)
+                if m:
+                    self.status['Error'], self.status['MotionStatus'] = m.group(1), m.group(2)
+                if "CRIServerManager" in text and "as" in p:
+                    self.status['CRI_Status'] = p[-1]
+                if self.verbose and p[3] not in ("INFO", "DEBUG"):
+                    print("  <", text)
+            self._changed.notify_all()
 
-    
+    def _parse_status(self, p):
+        s = self.status
+        joints = _after(p, "POSJOINTCURRENT", self.n_joints)
+        cart = _after(p, "POSCARTROBOT", 6)
+        if joints:
+            s['Joints'] = joints
+        if cart:
+            s['GlobalPosition'] = " ".join("%.2f" % v for v in cart)
+            x, y, z, rx, ry, rz = cart
+            o = self.robot_offset
+            # inverse of moveo(): x_robot = -y_rel + ox, y_robot = x_rel + oy
+            s['RelativePosition'] = " ".join("%.2f" % v for v in (
+                y - o['y'], -(x - o['x']), z - o['z'], rx - o['rx'], ry - o['ry'], rz - o['rz']))
+        if "ERROR" in p:
+            i = p.index("ERROR")
+            s['Error'] = p[i + 1]
+            codes = [int(v) for v in p[i + 2:i + 2 + self.n_joints]]
+            s['JointErrors'] = codes
+        s['EStop'] = (_after(p, "ESTOP", 1, int) or [None])[0]
+        s['KinState'] = (_after(p, "KINSTATE", 1, int) or [None])[0]
+        sp = _after(p, "CARTSPEED", 1)
+        if sp:
+            s['GlobalSpeed'] = str(sp[0])
+        mode = _after(p, "MODE", 1, str)
+        if mode:
+            s['MotionType'] = mode[0]
+        s['Enabled'] = bool(s['JointErrors']) and not any(c & 0x04 for c in s['JointErrors'])
+        s['Status'] = True
 
-    def disable_magnet(self):
-        comm="CRISTART 1234 CMD DOUT 24 false CRIEND"
-        self.command_buffer_fill(comm)
-        time.sleep(2.0)
+    # ------------------------------------------------------------------ status helpers
+    def get_status(self, req='all'):
+        with self._state_lock:
+            return dict(self.status) if req == 'all' else self.status[req]
 
-    def get_status(self,req='all'):
-        if req == 'all':
-            return self.status
-        else:
-            return self.status[req]
-            
-    
-    def move_pos(self,pos):
-        x=pos['x']
-        y=pos['y']   
-        z=pos['z']  
-        rx=pos['rx']
-        ry=pos['ry']
-        rz=pos['rz']
-        speed=pos['speed']
-        self.move(self, x, y, z, rx, ry, rz)
+    def errors(self):
+        """human readable joint errors, e.g. {1: ['TEMP ...', 'MNE ...'], ...} (joint numbers from 1)"""
+        return {i + 1: decode_joint_error(c) for i, c in enumerate(self.status['JointErrors']) if c}
 
-    def Set_Offset(self):
-        print(f" current parameter {self.robot_offset}")
-        return 0
-    
-    def moveo(self, x=0, y=0, z=0, rx=0, ry=0, rz=0,speed=0):
-        xo = -1*y + self.robot_offset['x']
-        yo = x + self.robot_offset['y']
-        zo = z + self.robot_offset['z']
-        rxo = rx + self.robot_offset['rx']
-        ryo = ry + self.robot_offset['ry']
-        rzo = rz + self.robot_offset['rz']
- 
-        return self.move(xo,yo,zo,rxo,ryo,rzo,speed)
-    
-    def move(self, x=240.00, y=0, z=240, rx=-180, ry=0, rz=180,speed=20):
-        if(self.status['ReferenceAllReached']):
-            # Startet einen Bewegungsthread
-            self.status['PositionReached'] = False
-            move_thread = threading.Thread(target=self._move, args=(x, y, z, rx, ry, rz,speed))
-            move_thread.start()
-            move_thread.join()          
-            if self.status['PositionReached']:
-                print("done")#("Position reached")
-            #print(self.status['PositionReached'])
-        else:
-            self.status['Message'] = "Biite erst alle Achsen referenzieren"
-            print(self.status)
-
-    def _move(self, x, y, z, rx, ry, rz,speed=20):
-        self.status['PositionReached'] = False
-        #x = self.eval_limit(x,self.robot_limits['x_min'],self.robot_limits['x_max'])
-        #y = self.eval_limit(y,self.robot_limits['y_min'],self.robot_limits['y_max'])        
-        z = self.eval_limit(z,self.robot_limits['z_min'],self.robot_limits['z_max'])
-        
-        comm= f"CRISTART 1234 CMD Move Cart {x} {y} {z} {rx} {ry} {rz} 0 0 0 {speed} #base CRIEND"
-        self.command_buffer_fill(comm)
-        while(self.status['PositionReached'] != True):
-            dummy=0
-        return self.status['PositionReached']
-
-    def eval_limit(self,value,limit_min,limit_max):
-        #print(f"limit  {value}  {limit_min}  {limit_max}")
-        if float(value) >= float(limit_max):
-            print(f"limit MAX reached value: {value} Limit max: {limit_max}")
-            return limit_max
-        if float(value) <= float(limit_min):
-            print(f"limit MIN reached value: {value} Limit min: {limit_min}")
-            return limit_min     
-        return value
-        
-
-        
-    def Set_Limit(self, id='' ,val=130.00 ):
-        if id != '':
-            self.robot_limits[id]= str(val)
-            
-    def ReferenceJointsCustomSequence(self,sequence = [1,2,3,4]):
-        # Control the sequence of axis referencing procedure
-        self.status['ReferenceAllReached'] = False
-        for axis in sequence:
-            #print("Reference Axis A",axis)
-            move_thread = threading.Thread(target=self.ReferenceSingleJoint(axis))
-            move_thread.start()
-            move_thread.join() 
-        # TODO read baxl status instead of set status "blindly"
-        self.status['ReferenceAllReached'] = True
-        
-    def ReferenceSingleJoint(self,Index,Type="A"):
-        print(f"Reference single joint", Type ,Index )
-
-        comm="CRISTART 1234 CMD Enable CRIEND"
-        self.command_buffer_fill(comm)
-        time.sleep(1.5)
-        comm="CRISTART 1234 CMD ReferenceSingleJoint " + Type + str(Index) + "CRIEND"
-        self.command_buffer_fill(comm)
-        # todo wait for callback
-        time.sleep(5)
-    
-    
-    def SetFlag_ReferenceAllJoints(self,flag):
-        self.status['ReferenceAllReached'] = flag
-
-    def SetFlag_PositionReached(self):
-        self.status['PositionReached'] = True    
-    
-    def ReferenceAllJoints(self):
-        # Startet einen Bewegungsthread
-        self.status['ReferenceAllReached'] = False
-        move_thread = threading.Thread(target=self._ReferenceAllJoints)
-        move_thread.start()
-        move_thread.join() 
-        if self.status['ReferenceAllReached']:
-            print("Reached")
-            self.enable()
-                
-    
-    def _ReferenceAllJoints(self):
-        print(f"Reference all joints")
-
-        comm="CRISTART 1234 CMD Enable CRIEND"
-        self.command_buffer_fill(comm)
-        time.sleep(1.5)
-        comm="CRISTART 1234 CMD ReferenceAllJoints CRIEND"
-        self.command_buffer_fill(comm)
-        
-        time.sleep(30)
-
-        self.status['ReferenceAllReached'] = True
-
-    def get_reference_info(self):
-        #CRISTART 1234 CMD GetReferencingInfo CRIEND
-        comm="CRISTART 1234 CMD GetReferencingInfo CRIEND"
-        self.command_buffer_fill(comm)
-    
-    def set_ros_true(self):
-        print("set true")
-        self.status['PositionReached'] = True
-    
-    #["Joint", "CRISTART 1234 CMD MotionTypeJoint CRIEND"],
-    #["CartBase", "CRISTART 1234 CMD MotionTypeCartBase CRIEND"],
-
-    def motion_type(self,_type="cartesian"):
-        if(_type=="joint"):
-            print(_type)
-            comm="CRISTART 1234 CMD MotionTypeJoint CRIEND"
-            self.command_buffer_fill(comm)
-            time.sleep(2.0)
-            
-        if(_type=="cartesian"):
-            print(_type)
-            comm="CRISTART 1234 CMD MotionTypeCartBase CRIEND"
-            self.command_buffer_fill(comm)
-            time.sleep(2.0)    
-
-    
-
-    def command_buffer_fill(self,comm):
-        self.messages_to_send.append(comm)
-    
-    def command_buffer_write(self,log):
-        #print("write_command_buffer" + str(len(messages_to_send)))
-        if len(self.messages_to_send) > 0:
-            for message in self.messages_to_send:
-                #####print("-- Sending message:" ,  message)
-                self.cri_msg(message,log)
-                
-        self.messages_to_send.clear()
-
-    def heartbeat(self,log):
-        x = self.status['ApproachSpeedX']
-        y = self.status['ApproachSpeedY']
-        z = self.status['ApproachSpeedZ']
-        #messageAliveJog = "CRISTART 1234 ALIVEJOG 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 CRIEND"
-        messageAliveJog = f"CRISTART 1234 ALIVEJOG  {x} {y} {z} 0.0 0.0 0.0 0.0 0.0 0.0 CRIEND"      
-        self.cri_msg(messageAliveJog,log)
-
-    def approach_start(self,vector,speed):
-        #'ApproachSpeedX':0.0,
-        
-        self.status["ApproachSpeed" + vector.upper()] = speed
-        
-    def approach_stop(self):
-        #'ApproachSpeedX':0.0,
-        self.status["ApproachSpeedX"] = 0
-        self.status["ApproachSpeedY"] = 0
-        self.status["ApproachSpeedZ"] = 0
-
-    def heartbeat_robot_speed(self,x=0,y=0,z=0,rx=0,ry=0,rz=0,log="False"):
-        tes=0
-        messageAliveJog = f"CRISTART 1234 ALIVEJOG  {x} {y} {z} {rx} {ry} {rz} 0.0 0.0 0.0 CRIEND" 
-        self.cri_msg(messageAliveJog,log)   
-        #print_status()
-
-    def cri_msg(self,stg,log):
-        callback_str=stg.encode('utf-8')
-        ret_str=bytearray(callback_str)
-        rec = sock.sendall(ret_str)
-    
-        response="t"
-        if(log):
-            response = sock.recv(4096)#1*1024)  # Empfange bis zu 1024 Bytes (kann angepasst werden)
-            #print(response)
-            self.pars_msg(response)
-
-
-#################################################################################################
-# 0 1 2 3 4 usw
-#['CRISTART', '217', 'LOGMSG', 'INFO', '90551', 'CRIServerManager:', 'Client', 'accepted', '']
-#['CRISTART', '218', 'LOGMSG', 'INFO', '90552', 'CRI-Server:', 'starting', '']
-#len 11 -->['CRISTART', '219', 'LOGMSG', 'INFO', '90552', 'CRIServerManager:', 'Client', 'connected', 'as', 'active', '']
-
-# len 114
-#['CRISTART', '23', 'STATUS', 'MODE', 'joint', 'POSJOINTSETPOINT', '11.77', '3.13', '13.11', '73.77', '11.76', '0.00', #'0.00', '0.00', '0.00', '0.00', '0.00', '0.00', '0.0', '0.0', '0.0', '0.0', 'POSJOINTCURRENT', '11.76', '3.13', '13.11', #'73.76', '11.75', '0.00', '0.00', '0.00', '0.00', '0.00', '0.00', '0.00', '0.0', '0.0', '0.0', '0.0', 'POSCARTROBOT', #'240.0', '50.0', '250.0', '-179.99', '0.00', '180.00', 'POSCARTPLATTFORM', '0.0', '0.0', '0.0', 'OVERRIDE', '90.0', 'DIN', #'0', 'DOUT', '0', 'ESTOP', '3', 'SUPPLY', '0', 'CURRENTALL', '0', 'CURRENTJOINTS', '700', '700', '800', '700', '600', '0', #'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'ERROR pos79', 'NoError', '0', '0', '0', '0', '0', '0', '512', '512', '512', #'512', '512', '512', '512', '512', '512', '512', 'KINSTATE', '0', 'OPMODE', '-1', 'CARTSPEED', '0.0', 'GSIG', '00', #'FRAMEROBOT', 'base', '240.0', '50.0', '250.0', '-179.99', '0.00', '180.00', '']
-
-
-#len-------- 101
-#['CRISTART', '743', 'VARIABLES', 'ValuePosVariable', 'position', '283.239', '0', '271.723', '180', '3.68871e-05', '180', '0', '10', '0', '80', #'0', '0', '0', '0', '0', 'ValueNrVariable', 'programrunning', '0', 'ValueNrVariable', 'logicprogramrunning', '0', 'ValueNrVariable', 'parts-good', #'0', 'ValueNrVariable', 'parts-bad', '0', 'ValuePosVariable', 'userframe-a', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', #'0', 'ValuePosVariable', 'userframe-b', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'ValuePosVariable', 'userframe-#c', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'ValuePosVariable', 'position-userframe', '0', '0', '0', '0', '0', #'0', '0', '0', '0', '0', '0', '0', '0', '0', '0', '']
-
-#len-------- 40
-#['CRISTART', '32', 'LOGMSG', 'INFO', '531450', 'Temps', 'Board', 'Robot:', '', '', '28.1', '', '', '30.0', '', '', '28.5', '', '', '36.9', '', '', #'33.2', 'Temps', 'Motor', 'Robot:', '', '-25.6', '', '-25.6', '', '-25.6', '', '-25.6', '', '-25.6', 'Temp', 'CPU:', '53.6', '']
-
-
-#len-------- 63
-# at startup when nnot enabled and not referenced    
-#['CRISTART', '35', 'LOGMSG', 'INFO', '540155', 'Pos:', '', '', '283.2', '', '', '', '', '0.0', '', '', '271.7', '', '180.0', '', '', '', '0.0', #'', '180.0', '', '', '', 'Joints:', '', '', '', '', '0.0', '', '', '', '10.0', '', '', '', '', '0.0', '', '', '', '80.0', '', '', '', '', '0.0', #'', '', 'Status:', '_MNE_COM,', 'MotionNotAllowed', '', '', 'Prog:', 'Stp,', 'None', '']
-    
-
-#len-------- 61
-#['CRISTART', '87', 'LOGMSG', 'INFO', '263731', 'Pos:', '', '', '254.1', '', '', '', '', '0.0', '', '', '291.7', '-170.3', '', '', '', '0.0', 
-#'-180.0', '', '', '', 'Joints:', '', '', '', '', '0.0', '', '', '', '', '3.3', '', '', '', '', '2.8', '', '', '', '83.9', '', '', '', '-9.7', '', #'', 'Status:', 'NoError,', 'KinOK', '', '', 'Prog:', 'Stp,', 'None', '']
-
-    
-    def pars_msg(self,callback_msg):
-        messages = callback_msg.split(b'CRIEND\n')
-        message_dict = {}
-        for i, message in enumerate(messages):
-            if message.startswith(b'CRISTART'):
-                parts = message.split(b' ')
-                parts = [item.decode('utf-8').replace('#', '') for item in parts]
-
-                if len(parts)==63: # only at statup
-                    self.status['Error'] = parts[55]
-                    self.status['MotionStatus'] = parts[56]
-                    
-                if len(parts)==61: # only at statup
-                    self.status['Error'] = parts[53]
-                    self.status['MotionStatus'] = parts[54]
-
-                
-                #if len(parts)!=114 and len(parts)!=101 :   
-                 #   asda=0
-                    #print("len--------",len(parts))
-                    #print(parts)
-                
-                if len(parts)==114:
-                    if parts[3] == 'MODE' and parts[22] == 'POSJOINTCURRENT':# and parts[40] == 'POSCARTROBOT':
-                        
-                        #print(f"  joint pos {parts[22]}  cart pos  {parts[39]}  cart speed  {parts[101]} ERROR  {parts[79]}")
-                        self.status['GlobalPosition'] = (
-                            parts[40] + " " + 
-                            parts[41] + " " + 
-                            parts[42] + " " + 
-                            parts[43] + " " + 
-                            parts[44] + " " + 
-                            parts[45]
-                        )
-
-                        self.status['RelativePosition'] = (
-                            str(float(parts[41]) - (self.robot_offset['y'])) + " " +  # x 40 and y 41 abs vertauscht
-                            str( -1*( float(parts[40]) - (self.robot_offset['x']))   )  + " " + 
-                            str(float(parts[42]) - (self.robot_offset['z'])   )  + " " + 
-                            str(float(parts[43]) - self.robot_offset['rx'] ) + " " + 
-                            str(float(parts[44]) - self.robot_offset['ry'] ) + " " + 
-                            str(float(parts[45]) - self.robot_offset['rz'] ) 
-                        )                        
-                        self.status['Error'] = parts[80]
-                        self.status['GlobalSpeed'] = parts[102]
-
-                if len(parts)==9:
-                    if parts[6] == 'MoveTo' and parts[7] == 'done' :
-                        self.status['PositionReached'] = True
-                        #print("Ziel erreicht----###############-------------------------------------------------") 
-                
-                if len(parts)==11:
-                    if parts[5] == 'CRIServerManager:' and parts[9] != '':
-                        self.status['CRI_Status'] = parts[9]
-                        #print("CRI_Status:   ",self.status['CRI_Status'])# , " len" , len(parts) )                 
-    
     def print_status(self):
         if self.has_status_changed():
-            status_string = ", ".join([f"{key}: {value}" for key, value in self.status.items()])
-            #print(status_string)
-            self.update_previous_status()        
+            print(", ".join("%s: %s" % kv for kv in self.status.items()))
+            self.update_previous_status()
 
     def has_status_changed(self):
-        # Überprüfen, ob sich der Status geändert hat
         return self.status != self.previous_status
 
     def update_previous_status(self):
-        # Aktualisieren des vorherigen Status
-        self.previous_status = self.status.copy()
+        self.previous_status = dict(self.status)
+
+    # ------------------------------------------------------------------ basic commands
+    def enable(self, timeout=5.0):
+        """Reset + Enable; raises RobotError if the joints stay 'motor not enabled'"""
+        self.send_cmd("Reset")
+        time.sleep(0.5)
+        self.send_cmd("Enable")
+        if not self._wait(lambda: self.status['Enabled'], timeout):
+            raise RobotError("Motoren nicht freigegeben: %s" % (self.errors() or self.status['Error']))
+        return True
+
+    def reset(self):
+        return self.send_cmd("Reset")
+
+    def disable(self):
+        return self.send_cmd("Disable")
+
+    def stop(self):
+        """stop a running CMD Move motion and all jog/approach motion"""
+        self.approach_stop()
+        return self.send_cmd("Move Stop")
+
+    def enable_dout(self, pin):
+        return self.send_cmd("DOUT %d true" % pin)
+
+    def disable_dout(self, pin):
+        return self.send_cmd("DOUT %d false" % pin)
+
+    def enable_magnet(self):
+        return self.enable_dout(24)
+
+    def disable_magnet(self):
+        return self.disable_dout(24)
+
+    def set_ros_true(self):
+        return self.send_cmd("SetROSActive true")
+
+    def motion_type(self, _type="cartesian"):
+        """jog motion type: 'joint' or 'cartesian' (base frame)"""
+        self.send_cmd("MotionTypeJoint" if _type == "joint" else "MotionTypeCartBase")
+        self.status['MotionType'] = _type
+
+    # ------------------------------------------------------------------ referencing
+    def get_reference_info(self, timeout=3.0):
+        """{'all': bits, 'joints': [bits x12], 'mandatory': 0/1}; bit 1 = referenced, bit 2 = referencing"""
+        with self._state_lock:
+            self._refinfo = None
+        self.send_cmd("GetReferencingInfo", wait=False)
+        if not self._wait(lambda: self._refinfo is not None, timeout):
+            raise TimeoutError("keine ReferencingInfo")
+        return self._refinfo
+
+    def is_referenced(self):
+        return bool(self.get_reference_info()["all"] & 1)
+
+    def ReferenceAllJoints(self, timeout=120.0):
+        """enable, start 'reference all' and wait until the controller reports all joints referenced"""
+        self.status['ReferenceAllReached'] = False
+        self.enable()
+        self.send_cmd("ReferenceAllJoints")
+        self._wait_referenced(lambda info: info["all"] & 1, timeout)
+        self.status['ReferenceAllReached'] = True
+        print("Reached")
+        return True
+
+    def ReferenceSingleJoint(self, Index, Type="A", timeout=60.0):
+        """reference one joint. Index counts from 1 (joint 1 = base), CRI itself counts from 0."""
+        self.enable()
+        self.send_cmd("ReferenceSingleJoint %s%d" % (Type, Index - 1))
+        if Type == "A":
+            self._wait_referenced(lambda info: info["joints"][Index - 1] & 1, timeout)
+        return True
+
+    def ReferenceJointsCustomSequence(self, sequence=(1, 2, 3, 4, 5), timeout=60.0):
+        """reference joints one after the other, e.g. [4, 2, 3, 1, 5] (joint numbers from 1)"""
+        self.status['ReferenceAllReached'] = False
+        for axis in sequence:
+            print("Reference axis A%d" % axis)
+            self.ReferenceSingleJoint(axis, timeout=timeout)
+        self.status['ReferenceAllReached'] = self.is_referenced()
+        return self.status['ReferenceAllReached']
+
+    def _wait_referenced(self, done, timeout):
+        end = time.time() + timeout
+        time.sleep(1.0)
+        while time.time() < end:
+            info = self.get_reference_info()
+            if done(info):
+                return info
+            bad = [c for c in self.status['JointErrors'] if c & ~0x04]     # anything but MNE
+            if bad and not (info["all"] & 2):
+                raise RobotError("Referenzieren abgebrochen: %s" % self.errors())
+            time.sleep(1.0)
+        raise TimeoutError("Referenzieren nicht fertig nach %.0f s (%s)" % (timeout, self.errors()))
+
+    def SetFlag_ReferenceAllJoints(self, flag):
+        self.status['ReferenceAllReached'] = flag
+
+    def SetFlag_PositionReached(self):
+        self.status['PositionReached'] = True
+
+    # ------------------------------------------------------------------ motion
+    def move_pos(self, pos):
+        return self.move(pos['x'], pos['y'], pos['z'], pos['rx'], pos['ry'], pos['rz'], pos.get('speed', 20))
+
+    def Set_Offset(self, **offset):
+        """Set_Offset(x=420, y=-240, ...) changes the user frame used by moveo(); without args prints it"""
+        self.robot_offset.update({k: float(v) for k, v in offset.items()})
+        print(f" current parameter {self.robot_offset}")
+        return self.robot_offset
+
+    def moveo(self, x=0, y=0, z=0, rx=0, ry=0, rz=0, speed=0, timeout=60.0):
+        """move in the user frame (robot_offset; x/y swapped and rotated as before)"""
+        o = self.robot_offset
+        return self.move(-1 * y + o['x'], x + o['y'], z + o['z'], rx + o['rx'], ry + o['ry'], rz + o['rz'],
+                         speed, timeout=timeout)
+
+    def move(self, x=240.00, y=0, z=240, rx=-180, ry=0, rz=180, speed=20, timeout=60.0):
+        """cartesian move (base frame, mm/s). Blocks until reached; RobotError / TimeoutError otherwise."""
+        if not self.status['ReferenceAllReached']:
+            self.status['Message'] = "Bitte erst alle Achsen referenzieren"
+            raise RobotError(self.status['Message'])
+        z = self.eval_limit(z, self.robot_limits['z_min'], self.robot_limits['z_max'])
+        with self._state_lock:
+            self.status['PositionReached'] = False
+            done0, self._exec_error = self._exec_done, None
+        self.send_cmd("Move Cart %s %s %s %s %s %s 0 0 0 %s #base" % (x, y, z, rx, ry, rz, speed))
+        ok = self._wait(lambda: self._exec_done > done0 or self._exec_error or not self.connected, timeout)
+        if self._exec_error:
+            raise RobotError("Bewegung abgebrochen: %s" % self._exec_error)
+        if not ok:
+            try:
+                self.stop()
+            finally:
+                raise TimeoutError("Position nach %.0f s nicht erreicht, Bewegung gestoppt" % timeout)
+        if not self.connected:
+            raise RobotError("Verbindung waehrend der Bewegung verloren")
+        print("done")
+        return True
+
+    def eval_limit(self, value, limit_min, limit_max):
+        value, limit_min, limit_max = float(value), float(limit_min), float(limit_max)
+        if value >= limit_max:
+            print(f"limit MAX reached value: {value} Limit max: {limit_max}")
+            return limit_max
+        if value <= limit_min:
+            print(f"limit MIN reached value: {value} Limit min: {limit_min}")
+            return limit_min
+        return value
+
+    def Set_Limit(self, id='', val=130.00):
+        if id:
+            if id not in self.robot_limits:
+                raise KeyError("unbekanntes Limit %s (%s)" % (id, ", ".join(self.robot_limits)))
+            self.robot_limits[id] = float(val)
+
+    # ------------------------------------------------------------------ approach (jog) motion
+    def approach_start(self, vector, speed):
+        """jog in X/Y/Z with SPEED percent (-100..100) until approach_stop(); needs motion_type('cartesian')"""
+        if not -100 <= float(speed) <= 100:
+            raise ValueError("speed -100..100")
+        self.status["ApproachSpeed" + vector.upper()] = float(speed)
+
+    def approach_stop(self):
+        self.status["ApproachSpeedX"] = 0.0
+        self.status["ApproachSpeedY"] = 0.0
+        self.status["ApproachSpeedZ"] = 0.0
+
+    def heartbeat_robot_speed(self, x=0, y=0, z=0, rx=0, ry=0, rz=0, log=False):
+        """single ALIVEJOG with explicit jog values (the heartbeat thread sends zeros/approach speeds anyway)"""
+        self._raw_send("ALIVEJOG %s %s %s %s %s %s 0.0 0.0 0.0" % (x, y, z, rx, ry, rz))
+
+
+if __name__ == "__main__":
+    import sys
+    ip = sys.argv[1] if len(sys.argv) > 1 else "192.168.3.11"
+    r = IgusRobolink(ip)                      # read only: connect, print state, disconnect without Disable
+    r.connect()
+    try:
+        time.sleep(1.0)
+        print("Gelenke:", r.status['Joints'])
+        print("Position:", r.status['GlobalPosition'])
+        print("Fehler:", r.status['Error'], r.errors())
+        print("Referenz:", r.get_reference_info())
+    finally:
+        r.disconnect(disable=False)
