@@ -143,7 +143,7 @@ def receive_coordinates():
                         new_pos["rz"], 
                         speed)
             
-            return jsonify({"status": "success", "message": "Coordinates received", "data": coordinates})
+        return jsonify({"status": "success", "message": "Coordinates received", "data": coordinates})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -166,6 +166,54 @@ def get_position():
         return jsonify({"status": "success", "position": response})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route('/move_positionarray_speed', methods=['POST'])
+def move_positionarray_speed():
+    try:
+        data = request.json
+        coordinates = data.get("coordinates", [])
+        speed = data.get("speed", 10)  # Default speed is 10 if not provided
+
+        if not isinstance(coordinates, list) or not all(isinstance(coord, list) and len(coord) == 3 for coord in coordinates):
+            return jsonify({"status": "error", "message": "Invalid format. Expected coordinates: [[x,y,z], [x,y,z], [x,y,z]]"}), 400
+
+        if not isinstance(speed, (int, float)) or speed <= 0:
+            return jsonify({"status": "error", "message": "Invalid speed. Expected a positive number."}), 400
+
+        print(f"Received coordinates: {coordinates}")
+        print(f"Received speed: {speed}")
+
+        for coordinate in coordinates:  
+            position = robot.get_status('RelativePosition')
+            position_values = [float(x) for x in position.split()]
+            new_pos = {
+                "x": coordinate[0],
+                "y": coordinate[1],
+                "z": coordinate[2],
+                "rx": position_values[3],
+                "ry": position_values[4],
+                "rz": position_values[5],
+            }
+            print("New position from Array: ", new_pos)
+            
+            robot.moveo(
+                new_pos["x"], 
+                new_pos["y"], 
+                new_pos["z"], 
+                new_pos["rx"], 
+                new_pos["ry"], 
+                new_pos["rz"], 
+                speed
+            )
+            
+        return jsonify({"status": "success", "message": "Coordinates processed", "data": {"coordinates": coordinates, "speed": speed}})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+
+
 
 
 # curl -X POST http://localhost:5000/move_coordinate -H "Content-Type: application/json" -d '{"coordinate": "x", "value": 280, "speed": 10}'

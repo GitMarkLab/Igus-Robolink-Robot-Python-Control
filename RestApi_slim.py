@@ -6,6 +6,14 @@ import multiprocessing
 
 app = Flask(__name__)
 
+
+
+# curl -X POST http://localhost:5000/connect
+# curl -X POST http://localhost:5000/reference
+# curl -X GET http://localhost:5000/position
+
+
+
 # basic commands to run the robot via Rest API
 
 ## curl -X POST http://localhost:5000/connect
@@ -27,7 +35,7 @@ app = Flask(__name__)
 ## robot.moveo(240.0 ,165.9 ,176.7, -350.18, -0.0 ,360.0,10) ## referenzing position
 #curl -X POST http://localhost:5000/move \
 #     -H "Content-Type: application/json" \
-#     -d '{
+#8080     -d '{
 #           "x": 240.0 ,
 #           "y": 165.9  ,
 #           "z": 176.7,
@@ -100,7 +108,7 @@ def get_position():
             "ry": position_values[4],
             "rz": position_values[5]
         }
-        
+        print("Current position: ",response)
         return jsonify({"status": "success", "position": response})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
