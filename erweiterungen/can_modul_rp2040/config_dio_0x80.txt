@@ -1,0 +1,34 @@
+
+# igus CAN-Modul (RP2040) - Konfiguration
+# Einspielen: python3 igus_modul.py /dev/ttyACM0 config.txt (Modul startet danach neu)
+# Zahlen dezimal oder hex (0x..). Pins = GPIO-Nummern (GPn). -1 = nicht benutzt.
+
+# Betriebsart: dio = DIO-Modul, achse = simulierte Achse
+mode=dio
+
+# CAN-ID (Steuerung sendet an diese ID, Antwort kommt auf ID+1)
+# Original-DIO = 0x70, Achsen = 0x10..0x50; frei z. B. 0x80 (DIO) oder 0x60 (Achse)
+can_id=0x80
+
+# Transceiver SN65HVD230: CTX an can_tx, CRX an can_rx
+can_tx=5
+can_rx=4
+
+# DIO: Ausgaenge (Bit0..6 = DOut n..n+6) und Eingaenge (Bit0..5 = DIn n..n+5)
+out_pins=6,7,8,9,10,11,12
+in_pins=16,17,18,19,20,21
+# 1 = Eingang aktiv, wenn Pin auf GND gezogen wird (Optokoppler/Taster gegen GND)
+in_active_low=1
+# Byte der Antwort mit den Eingangsbits (gemessen: 7)
+din_byte=7
+# 1 = Ausgaenge nur schalten, wenn das Modul freigegeben (enabled) ist
+outputs_only_enabled=0
+
+# Keine Nachricht von der Steuerung fuer so viele ms -> Ausgaenge aus
+watchdog_ms=200
+
+# Achse: Startposition (Tics) und max. Tics pro 20-ms-Zyklus (0 = folgt sofort)
+axis_start_pos=0
+axis_max_step=0
+axis_reply_byte6=0
+

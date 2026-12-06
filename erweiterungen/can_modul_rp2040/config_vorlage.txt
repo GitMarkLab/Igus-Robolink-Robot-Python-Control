@@ -1,0 +1,77 @@
+# =====================================================================
+#  igus CAN-Modul (RP2040 / Pico) - Konfigurationsdatei
+# =====================================================================
+#  Einspielen (Modul startet danach mit den neuen Werten neu):
+#    Linux  : python3 igus_modul.py /dev/ttyACM0 config_vorlage.txt
+#    Windows: python igus_modul.py COM5 config_vorlage.txt
+#  Aktuelle Werte auslesen:
+#    python3 igus_modul.py /dev/ttyACM0
+#
+#  Regeln: eine Einstellung pro Zeile "name=wert", alles hinter # ist Kommentar.
+#  Zahlen dezimal (96) oder hex (0x60). Pins = GPIO-Nummer (GP6 -> 6). -1 = nicht benutzt.
+#  Fehlt eine Zeile, gilt der Standardwert (steht jeweils dahinter).
+#  Wichtig: Die Datei darf keine Zeile enthalten, die nur "END" heisst.
+# =====================================================================
+
+
+# ---------------------------------------------------------------------
+#  1. Betriebsart
+# ---------------------------------------------------------------------
+#  dio   = zusaetzliches DIO-Modul: 7 Ausgaenge, 6 Eingaenge
+#  achse = simulierte Achse: folgt der Sollposition der Steuerung und meldet sie als Istposition
+mode=achse                      # Standard: dio
+
+
+# ---------------------------------------------------------------------
+#  2. CAN-Bus
+# ---------------------------------------------------------------------
+#  CAN-ID: Die Steuerung sendet an diese ID, das Modul antwortet auf ID+1.
+#  Belegt am DCi: Achsen 0x10, 0x20, 0x30, 0x40, 0x50 und Original-DIO 0x70.
+#  Frei:          DIO z. B. 0x80 (=128), Achse z. B. 0x60 (=96).
+#  Dazu passend in RobotControl (Projektdatei .prj):
+#    DIO  : <DIOModule ID="128"/>            -> DOut/DIn 30..36 (iRC zaehlt 31..37)
+#    Achse: <ExternalAxis ... ID="96" .../>  -> externe Achse E1
+can_id=0x60                     # Standard: 0x80
+
+#  Pins zum Transceiver SN65HVD230 (CTX -> can_tx, CRX -> can_rx). Bitrate fest 500 kbit/s.
+can_tx=5                        # Standard: 5  (GP5)
+can_rx=4                        # Standard: 4  (GP4)
+
+
+# ---------------------------------------------------------------------
+#  3. Ausgaenge und Eingaenge (gelten in beiden Betriebsarten)
+# ---------------------------------------------------------------------
+#  Ausgaenge: Reihenfolge = Bit 0..6 = DOut 30..36 (bei can_id 0x80)
+out_pins=6,7,8,9,10,11,12       # Standard: GP6..GP12
+#  Eingaenge: Reihenfolge = Bit 0..5 = DIn 30..35
+in_pins=16,17,18,19,20,21       # Standard: GP16..GP21
+
+#  1 = Eingang aktiv, wenn der Pin nach GND gezogen wird (Taster/Optokoppler gegen GND,
+#      interner Pullup an). 0 = aktiv bei 3,3 V (interner Pulldown an).
+in_active_low=1                 # Standard: 1
+
+#  Byte der Antwort, in dem die Eingangsbits stehen (am Original gemessen: 7). Nicht aendern.
+din_byte=7                      # Standard: 7
+
+#  1 = Ausgaenge nur schalten, wenn das Modul von der Steuerung freigegeben (enabled) ist.
+outputs_only_enabled=0          # Standard: 0
+
+#  Sicherheit: Kommt so viele ms keine Nachricht von der Steuerung, gehen alle Ausgaenge aus.
+watchdog_ms=200                 # Standard: 200
+
+
+# ---------------------------------------------------------------------
+#  4. Nur fuer mode=achse
+# ---------------------------------------------------------------------
+#  Istposition nach dem Einschalten, in Tics (Tics = Grad x GearScale aus der .prj,
+#  z. B. GearScale 22.222 -> 90 Grad = 2000 Tics).
+axis_start_pos=0                # Standard: 0
+
+#  Maximale Bewegung pro 20-ms-Zyklus in Tics. 0 = Istposition folgt sofort der Sollposition.
+#  Beispiel: 200 Tics/Zyklus bei GearScale 22.222 = 9 Grad/Zyklus = 450 Grad/s.
+axis_max_step=200               # Standard: 0
+
+#  Feste Antwort-Bytes 6 und 7 wie bei einer echten igus-Achse (gemessen: 0x0E und 0x80).
+#  Die Eingangsbits werden zu Byte 7 dazu-ODER-t. Normalerweise nicht aendern.
+axis_reply_byte6=0x0E           # Standard: 0x0E
+axis_reply_byte7=0x80           # Standard: 0x80

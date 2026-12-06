@@ -75,3 +75,7 @@ https://wiki.cpr-robots.com/images/8/81/CPR_RobotInterfaceCRI_V17.pdf
 ##
 I would be very happy to know if you use the lib and what you do with it!
 just write to me!
+
+
+## Erweiterungen (Zusatz-I/O-Modul und Zusatzachse)
+Eigenbau-DIO-Modul und externe Achse (STS-Servo) am CAN-Bus der Steuerung: siehe [`erweiterungen/`](erweiterungen/README.md).
