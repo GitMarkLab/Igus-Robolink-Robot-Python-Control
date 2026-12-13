@@ -1,6 +1,19 @@
-### Class_IgusRobolink.py
+# igus robolink – Python control via CRI
+
 Python class to control an igus robolink robot through the CRI interface of Commonplace Robotics
-(TCP port 3920). Tested with an RL-DCi-5S-M (RobotControl V980-14).
+(TCP port 3920), plus a REST API, a SpaceMouse jog tool and home-made CAN extensions (extra I/O module,
+external axis). Tested with an RL-DCi-5S-M (RobotControl V980-14).
+
+![igus robolink DCi](dci.PNG)
+
+| File / folder | What |
+|---|---|
+| `Class_IgusRobolink.py` | The robot class (CRI client) |
+| `RestApi.py`, `RestApi_slim.py`, `*.openapi` | Flask REST API and OpenAPI specs (e.g. for GPT actions) |
+| `spacemouse_jog.py` | Jog the robot with a 3Dconnexion SpaceMouse |
+| `tests/` | Tests against a fake CRI server, no robot needed |
+| `erweiterungen/` | Extensions on the controller's CAN bus: extra DIO module, external axis (STS servo) |
+| `*.ipynb` | Example notebooks |
 
 ## Features
 - Connect: one socket per robot, a receive thread with buffering (messages split across TCP packets are
@@ -54,6 +67,11 @@ curl -X POST -H "X-Api-Token: $IGUS_API_TOKEN" http://localhost:5000/connect
 
 `POST /stop` stops the robot. `IGUS_IP` sets the robot address (default 192.168.3.11).
 
+## SpaceMouse jog
+`python3 spacemouse_jog.py 192.168.3.11` jogs the robot with a 3Dconnexion SpaceNavigator (Linux joystick API,
+no extra modules). Left button = arm / disarm, right button = stop, both buttons held 3 s = reference all
+joints. Releasing the puck stops the motion; `--test` only prints the axes. See the docstring for options.
+
 ## Tests
 `python3 tests/test_robolink.py` runs against a small fake CRI server (`tests/mock_cri.py`), no robot needed.
 
@@ -69,13 +87,22 @@ curl -X POST -H "X-Api-Token: $IGUS_API_TOKEN" http://localhost:5000/connect
 | 7 | 0x40 | OC – overcurrent |
 | 8 | 0x80 | DRV – driver error |
 
+## Troubleshooting
+- **All joints report TEMP + MNE (0x05) and nothing moves:** the motors have no power. Typical causes: the
+  e-stop is pressed, or the 2-pin "motor bridge" (Motorbrücke) on the support module is open (pin 1 24 V out
+  ↔ pin 2 motor in must be bridged or go through your safety circuit). An e-stop shows up like this, not as
+  an ESTOP flag.
+- **After an e-stop:** joint 3 has no brake and can sag → reference again before moving.
+- **Joint 3 reports a short POS (position lag) during referencing:** seen on every run, the controller
+  continues; the class tolerates it.
+- **Commands are ignored:** while iRC is connected, the controller ignores other CRI clients.
+
 ## Further links
 https://wiki.cpr-robots.com/images/8/81/CPR_RobotInterfaceCRI_V17.pdf
 
-##
-I would be very happy to know if you use the lib and what you do with it!
-just write to me!
+## Extensions (extra I/O module and external axis)
+Home-made DIO module and external axis (STS servo) on the controller's CAN bus, with the recorded CAN
+protocol: see [`erweiterungen/`](erweiterungen/README.md).
 
-
-## Erweiterungen (Zusatz-I/O-Modul und Zusatzachse)
-Eigenbau-DIO-Modul und externe Achse (STS-Servo) am CAN-Bus der Steuerung: siehe [`erweiterungen/`](erweiterungen/README.md).
+## Feedback
+I would be very happy to know if you use the lib and what you do with it – just write to me!

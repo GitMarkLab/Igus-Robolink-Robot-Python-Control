@@ -1,34 +1,35 @@
-# Erweiterungen für die igus robolink DCi (CPRCANv2)
+# Extensions for the igus robolink DCi (CPRCANv2)
 
-Eigenbau-Module am internen CAN-Bus der Steuerung (500 kbit/s, Zyklus 20 ms), Stand 2026-12-06.
-Getestet mit RobotControl V980-14-002-3 (Embedded, Raspberry Pi) und iRC V14.
+Home-made modules on the controller's internal CAN bus (500 kbit/s, 20 ms cycle), state 2026-12.
+Tested with RobotControl V980-14-002-3 (embedded, Raspberry Pi) and iRC V14.
 
-| Ordner | Was | Status |
+| Folder | What | Status |
 |---|---|---|
-| `dio_modul_esp32/` | Zusätzliches DIO-Modul (7 Ausgänge, 6 Eingänge) auf ESP32, Schaltpläne für ESP32/ESPDuino/RP2040/Blue Pill, `vdio.py` = virtuelles Modul per SocketCAN | ESP32-Firmware kompiliert; Protokoll mit virtuellem Modul + RP2040 am echten Bus verifiziert |
-| `can_modul_rp2040/` | **Eine** Firmware (UF2) für RP2040: DIO-Modul *oder* simulierte Achse, Einstellung per `config.txt` (`igus_modul.py`) | am echten Bus getestet (DIO 0x80, Achse 0x60) |
-| `sts_achse_esp32/` | Externe Achse E1 mit Feetech-STS-Servo (ESP32 + CAN + Servoadapter) | am echten Roboter gefahren (iRC und CRI) |
+| `dio_modul_esp32/` | Additional DIO module (7 outputs, 6 inputs) on an ESP32, wiring diagrams for ESP32 / ESPDuino / RP2040 / Blue Pill, `vdio.py` = virtual module via SocketCAN | ESP32 firmware compiles; protocol verified with the virtual module and an RP2040 on the real bus |
+| `can_modul_rp2040/` | **One** firmware (UF2) for the RP2040: DIO module *or* simulated axis, selected by `config.txt` (`igus_modul.py`) | tested on the real bus (DIO 0x80, axis 0x60) |
+| `sts_achse_esp32/` | External axis E1 with a Feetech STS servo (ESP32 + CAN + servo adapter) | moved on the real robot (iRC and CRI) |
 
-## Protokoll (am Original mitgeschnitten)
-- Steuerung → ID: `14 VV P3 P2 P1 P0 CNT DOUT` alle 20 ms (Achse: VV=0x80, P = Soll in Tics; DIO: VV=0, DOUT Bit0..6)
-- Modul → ID+1: `ERR P3 P2 P1 P0 CNT B6 B7` (Achse z. B. `04 00 00 06 1D 90 0E 80`; DIO: Eingänge in B7)
-- `01 06` Reset (ERR 0x04), `01 09` Enable (ERR 0x00), `01 0A` Disable (ERR 0x04); nach dem Einschalten ERR 0x0C
-- ERR-Bits: 0x01 Übertemperatur, 0x02 Unterspannung/Not-Aus, 0x04 Motor nicht freigegeben, 0x08 Kommunikation, 0x10 Schleppfehler, 0x20 Encoder, 0x40 Überstrom, 0x80 Treiber
-- Echte Achsen senden zusätzlich auf ID+3 `12 00 00 00 00 00 00 XX` (Status, wird nicht benötigt)
-- Referenzieren einer Zusatzachse: Befehlsablauf noch nicht mitgeschnitten (Servo mit Absolutgeber braucht keine Referenzfahrt)
+## Protocol (recorded from the original modules)
+- Controller → ID: `14 VV P3 P2 P1 P0 CNT DOUT` every 20 ms (axis: VV=0x80, P = setpoint in tics; DIO: VV=0, DOUT bit0..6)
+- Module → ID+1: `ERR P3 P2 P1 P0 CNT B6 B7` (axis e.g. `04 00 00 06 1D 90 0E 80`; DIO: inputs in B7)
+- `01 06` reset (ERR 0x04), `01 09` enable (ERR 0x00), `01 0A` disable (ERR 0x04); after power-up ERR 0x0C
+- ERR bits: 0x01 overtemperature, 0x02 undervoltage / e-stop, 0x04 motor not enabled, 0x08 communication, 0x10 position lag, 0x20 encoder, 0x40 overcurrent, 0x80 driver
+- Real axes additionally send `12 00 00 00 00 00 00 XX` on ID+3 (status, not needed)
+- Referencing an external axis: command sequence not recorded yet (a servo with an absolute encoder does not need a reference run)
 
-## In RobotControl eintragen (`Data/Projects/robolink/RL-DCi-5S-M.prj` auf der Steuerung)
-- DIO: `<DIOModule ID="128"/>` (oder per CRI `CONFIG SetDIOModules 112 128 0 0 0 0 0 0 0 0`, wird sofort in die .prj geschrieben) → DOut/DIn 30–36 (iRC zählt 31–37)
-- Achse: `<ExternalAxis Type="" Kinematic="Independent" Number="0" ID="96" MotionMode="Position" GearScale="11.378" Min="-170" Max="170" VelMax="90" Acc="900" AccInc="3000" DirectionAngleToY="0" lz0="0" Dir="1" Offset="0"/>`
-  (Vorlage aus den iRC-Beispielprojekten, z. B. `REBEL-6DOF-01-7thAxis.prj`). Bis zu 3 Zusatzachsen (E1–E3).
-- Danach RobotControl bzw. Steuerung neu starten. Log: „External Joint 0: CAN ID 0x60 - GearScale …“.
+## Registering a module in RobotControl (`Data/Projects/robolink/RL-DCi-5S-M.prj` on the controller)
+- Back up the project file before editing it.
+- DIO: `<DIOModule ID="128"/>` (or via CRI `CONFIG SetDIOModules 112 128 0 0 0 0 0 0 0 0`, which is written to the .prj immediately) → DOut/DIn 30–36 (iRC counts 31–37)
+- Axis: `<ExternalAxis Type="" Kinematic="Independent" Number="0" ID="96" MotionMode="Position" GearScale="11.378" Min="-170" Max="170" VelMax="90" Acc="900" AccInc="3000" DirectionAngleToY="0" lz0="0" Dir="1" Offset="0"/>`
+  (template from the iRC example projects, e.g. `REBEL-6DOF-01-7thAxis.prj`). Up to 3 external axes (E1–E3).
+- Then restart RobotControl or the controller. Log: "External Joint 0: CAN ID 0x60 - GearScale …".
 
-## Per CRI fahren
-- E1: `CMD Move RelativeJoint 0 0 0 0 0 0 <dE1> 0 0 <vel%>` (E1 = erstes Zusatzfeld) bzw. `CMD Move Joint …`
-- **Achtung:** `CMD Move Cart …` setzt beim 5-Achser E1 auf 0, egal was in den Zusatzfeldern steht → erst kartesisch, dann E1 per Joint-Befehl.
-- In `STATUS … POSJOINTCURRENT` steht E1 an 6. Stelle (A6-Platz beim 5-Achser).
-- Solange iRC verbunden ist, ignoriert die Steuerung Befehle anderer CRI-Clients.
+## Moving via CRI
+- E1: `CMD Move RelativeJoint 0 0 0 0 0 0 <dE1> 0 0 <vel%>` (E1 = first extra field) or `CMD Move Joint …`
+- **Caution:** on the 5-axis robot `CMD Move Cart …` sets E1 to 0, whatever is in the extra fields → move cartesian first, then E1 with a joint command.
+- In `STATUS … POSJOINTCURRENT`, E1 is the 6th value (the A6 slot of the 5-axis robot).
+- While iRC is connected, the controller ignores commands from other CRI clients.
 
-## Hardware-Hinweise
-- Transceiver SN65HVD230 (3,3 V). **10 kΩ von CTX nach 3V3**, sonst zieht der Mikrocontroller beim Flashen/Reset den Bus dominant → Steuerung geht BUS-OFF (MCP2515 ohne Auto-Restart, nur Neustart hilft).
-- 120-Ω-Abschluss auf dem Transceiver-Modul entfernen, CAN-GND mit der Steuerungsmasse verbinden.
+## Hardware notes
+- Transceiver SN65HVD230 (3.3 V). **10 kΩ from CTX to 3V3**, otherwise the microcontroller pulls the bus dominant while flashing/resetting → the controller goes BUS-OFF (MCP2515 without auto-restart, only a reboot helps).
+- Remove the 120 Ω termination on the transceiver module and connect CAN GND to the controller ground.
