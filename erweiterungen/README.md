@@ -6,7 +6,7 @@ Tested with RobotControl V980-14-002-3 (embedded, Raspberry Pi) and iRC V14.
 | Folder | What | Status |
 |---|---|---|
 | `dio_modul_esp32/` | Additional DIO module (7 outputs, 6 inputs) on an ESP32, wiring diagrams for ESP32 / ESPDuino / RP2040 / Blue Pill, `vdio.py` = virtual module via SocketCAN | ESP32 firmware compiles; protocol verified with the virtual module and an RP2040 on the real bus |
-| `can_modul_rp2040/` | **One** firmware (UF2) for the RP2040: DIO module *or* simulated axis, selected by `config.txt` (`igus_modul.py`) | tested on the real bus (DIO 0x80, axis 0x60) |
+| `can_modul_rp2040/` | **One** firmware (UF2) for the RP2040 / Raspberry Pi Pico: DIO module *or* simulated axis, selected by `config.txt` (`igus_modul.py`). Flashed as is it is a DIO module 0x80. | tested on the real bus (DIO 0x80, axis 0x60) |
 | `sts_achse_esp32/` | External axis E1 with a Feetech STS servo (ESP32 + CAN + servo adapter) | moved on the real robot (iRC and CRI) |
 
 ## Protocol (recorded from the original modules)

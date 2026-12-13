@@ -2,6 +2,10 @@
 
 State 2026-12. Runs on the igus robolink DCi (CPRCANv2, 500 kbit/s) as a **DIO module** or a **simulated axis**.
 
+**Quick start as I/O module:** flash `igus_can_modul.ino.uf2` onto a Raspberry Pi Pico – out of the box it is an
+additional DIO module with CAN ID 0x80 (DOut/DIn 30–36). Wire an SN65HVD230 (see *Caution* below) and register
+the module in RobotControl. A config file is only needed for other IDs or the axis mode.
+
 ## Files
 | File | Purpose |
 |---|---|
