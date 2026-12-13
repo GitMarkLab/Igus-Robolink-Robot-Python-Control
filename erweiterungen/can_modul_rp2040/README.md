@@ -6,6 +6,10 @@ State 2026-12. Runs on the igus robolink DCi (CPRCANv2, 500 kbit/s) as a **DIO m
 additional DIO module with CAN ID 0x80 (DOut/DIn 30–36). Wire an SN65HVD230 (see *Caution* below) and register
 the module in RobotControl. A config file is only needed for other IDs or the axis mode.
 
+![Wiring of the Pico as I/O module](pico_io_module.png)
+
+(Generated with `pico_io_schematic.py`, needs schemdraw.)
+
 ## Files
 | File | Purpose |
 |---|---|
